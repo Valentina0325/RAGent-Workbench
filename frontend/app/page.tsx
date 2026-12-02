@@ -6,6 +6,7 @@ import Papa from 'papaparse';
 import WorkbenchSidebar from '@/components/WorkbenchSidebar';
 import ChatMessage, { type Message } from '@/components/ChatMessage';
 import DataPanel from '@/components/DataPanel';
+import * as dbApi from '@/lib/db-api';
 
 // ---- 类型 ----
 interface KBInfo {
@@ -183,75 +184,133 @@ export default function WorkbenchPage() {
     }
   }, [kbs, activeKB]);
 
-  // ---- 初始化：恢复会话列表（含旧版单会话数据迁移）----
+  // ---- 初始化：优先从服务端数据库恢复，失败回退 localStorage 并迁移 ----
   useEffect(() => {
-    let loaded: Session[] = [];
-    try {
-      const raw = localStorage.getItem('workbench_sessions');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) loaded = parsed.filter(s => s && s.id);
-      }
-    } catch {}
+    let cancelled = false;
+    const applyLoaded = (loaded: Session[]) => {
+      if (cancelled || loaded.length === 0) return;
+      loaded.sort((a, b) => b.updatedAt - a.updatedAt);
+      setSessions(loaded);
+      const active = loaded[0];
+      setActiveSessionId(active.id);
+      setMessages(active.messages || []);
+    };
 
-    // 迁移旧版 workbench_messages（单会话历史）
-    if (loaded.length === 0) {
+    (async () => {
+      let loaded: Session[] = [];
       try {
-        const old = localStorage.getItem('workbench_messages');
-        if (old) {
-          const msgs = JSON.parse(old);
-          if (Array.isArray(msgs) && msgs.length > 0) {
-            const now = Date.now();
-            loaded = [{
-              id: `s-${now}-migrated`,
-              title: deriveSessionTitle(msgs),
-              createdAt: now,
-              updatedAt: now,
-              messages: msgs,
-            }];
+        // 1) 从服务端数据库恢复
+        const remote = await dbApi.fetchSessions();
+        if (remote.length > 0) {
+          loaded = remote as Session[];
+        }
+      } catch {
+        // 后端不可用时静默回退本地缓存
+      }
+
+      if (loaded.length === 0) {
+        // 2) 回退 localStorage
+        try {
+          const raw = localStorage.getItem('workbench_sessions');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) loaded = parsed.filter(s => s && s.id);
+          }
+        } catch {}
+
+        // 3) 迁移旧版 workbench_messages（单会话历史）
+        if (loaded.length === 0) {
+          try {
+            const old = localStorage.getItem('workbench_messages');
+            if (old) {
+              const msgs = JSON.parse(old);
+              if (Array.isArray(msgs) && msgs.length > 0) {
+                const now = Date.now();
+                loaded = [{
+                  id: `s-${now}-migrated`,
+                  title: deriveSessionTitle(msgs),
+                  createdAt: now,
+                  updatedAt: now,
+                  messages: msgs,
+                }];
+              }
+            }
+          } catch {}
+        }
+
+        // 4) 把本地历史一次性迁移到服务端数据库
+        if (loaded.length > 0) {
+          try { await dbApi.migrateLocalSessions(loaded); } catch {}
+        } else {
+          const fresh = createEmptySession();
+          loaded = [fresh];
+          try { await dbApi.apiCreateSession(fresh); } catch {}
+        }
+      }
+      applyLoaded(loaded);
+
+      // 恢复 CSV 文件：服务端优先，本地回退并迁移
+      try {
+        let files: CSVFile[] = [];
+        const remoteFiles = await dbApi.fetchCSVFiles();
+        if (remoteFiles.length > 0) {
+          files = remoteFiles as CSVFile[];
+        } else {
+          const savedCSV = localStorage.getItem('workbench_csv_files');
+          if (savedCSV) {
+            const parsed = JSON.parse(savedCSV) as CSVFile[];
+            if (Array.isArray(parsed)) {
+              files = parsed;
+              for (const f of parsed) { try { await dbApi.apiSaveCSVFile(f); } catch {} }
+            }
           }
         }
-      } catch {}
-    }
-
-    if (loaded.length === 0) {
-      loaded = [createEmptySession()];
-    }
-    // 按最近更新排序
-    loaded.sort((a, b) => b.updatedAt - a.updatedAt);
-    setSessions(loaded);
-    const active = loaded[0];
-    setActiveSessionId(active.id);
-    setMessages(active.messages);
-
-    // 恢复 CSV 文件
-    const savedCSV = localStorage.getItem('workbench_csv_files');
-    if (savedCSV) {
-      try {
-        const parsed = JSON.parse(savedCSV) as CSVFile[];
-        setCSVFiles(parsed);
-        if (parsed.length > 0 && !activeCSVId) {
-          setActiveCSVId(parsed[0].id);
+        if (!cancelled && files.length > 0) {
+          setCSVFiles(files);
+          if (!activeCSVId) setActiveCSVId(files[0].id);
         }
       } catch {}
-    }
+
+      // 恢复 AI 报告历史到 localStorage（DataPanel 读取）
+      try {
+        const reports = await dbApi.fetchReports();
+        for (const [fileId, content] of Object.entries(reports)) {
+          localStorage.setItem(`workbench_ai_report_${fileId}`, content);
+        }
+      } catch {}
+    })();
+
     loadKBs();
+    return () => { cancelled = true; };
   }, [loadKBs]);
 
-  // ---- 持久化：当前会话消息写入会话列表 ----
+  // ---- 持久化：当前会话消息写入会话列表 + 同步服务端数据库 ----
   useEffect(() => {
     if (!activeSessionId) return;
+    let titleChanged = false;
+    let savedMessages: Message[] = [];
     setSessions(prev => {
       const next = prev.map(s => {
         if (s.id !== activeSessionId) return s;
         const title = s.title === '新对话' && messages.some(m => m.role === 'user')
           ? deriveSessionTitle(messages)
           : s.title;
-        return { ...s, title, messages: messages.slice(-100), updatedAt: Date.now() };
+        if (title !== s.title) titleChanged = true;
+        savedMessages = messages.slice(-100);
+        return { ...s, title, messages: savedMessages, updatedAt: Date.now() };
       });
       persistSessions(next);
       return next;
     });
+    // 异步写入 SQLite，不阻塞 UI
+    const timer = setTimeout(() => {
+      dbApi.apiSaveMessages(activeSessionId, savedMessages.length ? savedMessages : messages.slice(-100)).catch(() => {});
+      if (titleChanged) {
+        const s = sessions.find(x => x.id === activeSessionId);
+        if (s) dbApi.apiRenameSession(activeSessionId, s.title === '新对话' ? deriveSessionTitle(messages) : s.title).catch(() => {});
+      }
+    }, 400);
+    return () => clearTimeout(timer);
   }, [messages, activeSessionId]);
 
   // ---- 会话切换（保留滚动位置无需处理，直接换消息） ----
@@ -264,6 +323,7 @@ export default function WorkbenchPage() {
       persistSessions(next);
       return next;
     });
+    dbApi.apiCreateSession(s).catch(() => {});
     setActiveSessionId(s.id);
     setMessages([]);
   };
@@ -282,13 +342,17 @@ export default function WorkbenchPage() {
     const final = next.length > 0 ? next : [createEmptySession()];
     setSessions(final);
     persistSessions(final);
+    dbApi.apiDeleteSession(id).catch(() => {});
+    if (final.length === 1 && !next.length) {
+      dbApi.apiCreateSession(final[0]).catch(() => {});
+    }
     if (id === activeSessionId) {
       setActiveSessionId(final[0].id);
       setMessages(final[0].messages || []);
     }
   };
 
-  // ---- 持久化 CSV 文件列表 ----
+  // ---- 持久化 CSV 文件列表：localStorage + 服务端数据库 ----
   useEffect(() => {
     try {
       if (csvFiles.length > 0) {
@@ -297,6 +361,10 @@ export default function WorkbenchPage() {
         localStorage.removeItem('workbench_csv_files');
       }
     } catch {}
+    const timer = setTimeout(() => {
+      for (const f of csvFiles) dbApi.apiSaveCSVFile(f).catch(() => {});
+    }, 500);
+    return () => clearTimeout(timer);
   }, [csvFiles]);
 
   // ---- 自动滚动 ----
@@ -687,6 +755,9 @@ export default function WorkbenchPage() {
         onSelectCSV={(id) => { setActiveCSVId(id); setDataPanelCollapsed(false); }}
         onRemoveCSV={(id) => {
           setCSVFiles(prev => prev.filter(f => f.id !== id));
+          dbApi.apiDeleteCSVFile(id).catch(() => {});
+          dbApi.apiDeleteReport(id).catch(() => {});
+          try { localStorage.removeItem(`workbench_ai_report_${id}`); } catch {}
           if (activeCSVId === id) setActiveCSVId(null);
         }}
         collapsed={sidebarCollapsed}

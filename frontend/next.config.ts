@@ -12,6 +12,7 @@ const nextConfig: NextConfig = {
       { source: '/api/csv-analyze', destination: 'http://localhost:8000/csv-analyze' },
       { source: '/api/csv-report', destination: 'http://localhost:8000/csv-report' },
       { source: '/api/kb/:name/doc-content', destination: 'http://localhost:8000/kb/:name/doc-content' },
+      { source: '/api/db/:path*', destination: 'http://localhost:8000/db/:path*' },
     ];
   },
 };

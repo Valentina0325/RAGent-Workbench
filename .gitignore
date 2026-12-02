@@ -34,6 +34,13 @@ _ports.txt
 .vscode/
 .idea/
 
+# ========== 运行时数据库与数据 ==========
+backend/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # ========== OS ==========
 .DS_Store
 Thumbs.db

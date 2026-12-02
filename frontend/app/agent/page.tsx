@@ -29,22 +29,62 @@ export default function AgentPage() {
   const [error, setError] = useState('');
   const [mounted, setMounted] = useState(false);
 
-  // 加载 localStorage 中的数据
+  // 从服务端数据库加载（失败回退 localStorage）
+  const SESSION_ID = '__agent_legacy__';
   useEffect(() => {
-    const saved = localStorage.getItem('agent_messages');
-    if (saved) {
+    (async () => {
       try {
-        const parsed = JSON.parse(saved);
-        setMessages(parsed);
-      } catch (e) {}
-    }
-    setMounted(true);
+        const res = await fetch('/api/db/sessions/' + SESSION_ID + '/messages');
+        if (res.ok) {
+          const { messages: remote } = await res.json();
+          if (Array.isArray(remote) && remote.length > 0) {
+            setMessages(remote.map((m: any) => ({
+              id: m.id, role: m.role, content: m.content,
+              plan: m.meta?.plan, results: m.meta?.results,
+            })));
+          }
+        }
+      } catch {}
+      // 服务端为空时回退本地缓存并迁移
+      if (messages.length === 0) {
+        const saved = localStorage.getItem('agent_messages');
+        if (saved) {
+          try {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setMessages(parsed);
+              await fetch('/api/db/sessions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: SESSION_ID, title: 'Agent 助手' }),
+              }).catch(() => {});
+              await fetch('/api/db/sessions/' + SESSION_ID + '/messages', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ messages: parsed }),
+              }).catch(() => {});
+            }
+          } catch (e) {}
+        }
+      }
+      setMounted(true);
+    })();
   }, []);
 
-  // 保存到 localStorage
+  // 同步到服务端数据库 + localStorage
   useEffect(() => {
     if (mounted) {
       localStorage.setItem('agent_messages', JSON.stringify(messages));
+      fetch('/api/db/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: SESSION_ID, title: 'Agent 助手' }),
+      }).catch(() => {});
+      fetch('/api/db/sessions/' + SESSION_ID + '/messages', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages }),
+      }).catch(() => {});
     }
   }, [messages, mounted]);
 

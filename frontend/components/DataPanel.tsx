@@ -280,11 +280,12 @@ export default function DataPanel({ file, collapsed, onToggle }: DataPanelProps)
         }
       }
 
-      // 生成完成即持久化，下次打开该文件仍能看到这份报告
+      // 生成完成即持久化：本地缓存 + 服务端数据库
       if (acc) {
         try {
           localStorage.setItem(`workbench_ai_report_${fileId}`, acc);
         } catch {}
+        import('@/lib/db-api').then(api => api.apiSaveReport(fileId, acc).catch(() => {}));
       }
     } catch (err: any) {
       if (err.name !== 'AbortError') {
@@ -295,13 +296,14 @@ export default function DataPanel({ file, collapsed, onToggle }: DataPanelProps)
     }
   };
 
-  // 清除当前报告（同时删除本地保存的历史）
+  // 清除当前报告（同时删除本地与服务端历史）
   const clearReport = () => {
     setAiReport('');
     if (file?.id) {
       try {
         localStorage.removeItem(`workbench_ai_report_${file.id}`);
       } catch {}
+      import('@/lib/db-api').then(api => api.apiDeleteReport(file.id).catch(() => {}));
     }
   };
 

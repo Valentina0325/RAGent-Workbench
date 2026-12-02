@@ -14,13 +14,18 @@ import hashlib
 import numpy as np
 import jieba
 from rank_bm25 import BM25Okapi
-from typing import Optional
+from typing import Optional, Dict, Any, List
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
+import database as db
 
 load_dotenv()
 app = FastAPI(title="RAGent Workbench API")
+
+# ---------- 关系型数据库初始化（结构化业务数据持久化） ----------
+db.init_db()
+print(f"ℹ️ SQLite 数据库已初始化：{db.DB_PATH}")
 
 # ---------- 配置 ----------
 API_KEY = os.getenv("ZHIPU_API_KEY")
@@ -108,6 +113,10 @@ class KBManager:
 
     def create_kb(self, name):
         self._collection(name)
+        try:
+            db.upsert_kb(self._safe_name(name), name, 0)
+        except Exception as e:
+            print(f"⚠️ KB元数据写入失败: {e}")
         return True
 
     def delete_kb(self, name):
@@ -116,6 +125,10 @@ class KBManager:
             self.client.delete_collection(name=safe)
             self._bm25_cache.pop(name, None)
             self._chunks_cache.pop(name, None)
+            try:
+                db.delete_kb(safe)
+            except Exception as e:
+                print(f"⚠️ KB元数据删除失败: {e}")
             return True, ""
         except Exception as e:
             return False, str(e)
@@ -133,6 +146,14 @@ class KBManager:
         # 清除缓存
         self._bm25_cache.pop(kb_name, None)
         self._chunks_cache.pop(kb_name, None)
+        # 同步关系型数据库中的知识库与文档元数据
+        try:
+            safe = self._safe_name(kb_name)
+            db.upsert_kb(safe, kb_name, col.count())
+            doc_id = hashlib.md5(f"{safe}_{source_name}".encode()).hexdigest()
+            db.upsert_kb_document(doc_id, safe, source_name, len(chunks))
+        except Exception as e:
+            print(f"⚠️ 文档元数据写入失败: {e}")
         return len(chunks)
 
     def query(self, kb_name, question, top_k=3):
@@ -1150,8 +1171,139 @@ def chat_stream(req: ChatRequest):
 
 
 # =====================================================================
+#  业务数据持久化接口（SQLite）
+#  说明：会话/消息/CSV/AI报告等结构化数据由关系型数据库存储，
+#  ChromaDB 仅负责文档向量与检索索引，两者职责分离。
+# =====================================================================
+class SessionCreate(BaseModel):
+    id: str
+    title: str = "新对话"
+    createdAt: Optional[int] = None
+
+class SessionRename(BaseModel):
+    title: str
+    updatedAt: Optional[int] = None
+
+class MessageIn(BaseModel):
+    id: Optional[str] = None
+    role: str = "user"
+    content: str = ""
+    type: str = "text"
+    timestamp: Optional[int] = None
+    extra: Dict[str, Any] = {}
+
+class MessagesReplace(BaseModel):
+    messages: List[MessageIn] = []
+
+class CSVFileIn(BaseModel):
+    id: str
+    name: str
+    headers: List[str] = []
+    rows: List[Dict[str, Any]] = []
+    createdAt: Optional[int] = None
+
+class ReportIn(BaseModel):
+    content: str
+
+# ---------- 会话 ----------
+@app.get("/db/sessions")
+def db_list_sessions():
+    return {"sessions": db.list_sessions()}
+
+@app.post("/db/sessions")
+def db_create_session(req: SessionCreate):
+    return db.create_session(req.id, req.title, req.createdAt)
+
+@app.put("/db/sessions/{session_id}")
+def db_rename_session(session_id: str, req: SessionRename):
+    db.rename_session(session_id, req.title, req.updatedAt)
+    return {"ok": True}
+
+@app.patch("/db/sessions/{session_id}/touch")
+def db_touch_session(session_id: str, updatedAt: Optional[int] = None):
+    db.touch_session(session_id, updatedAt)
+    return {"ok": True}
+
+@app.delete("/db/sessions/{session_id}")
+def db_delete_session(session_id: str):
+    db.delete_session(session_id)
+    return {"ok": True}
+
+# ---------- 消息 ----------
+@app.get("/db/sessions/{session_id}/messages")
+def db_list_messages(session_id: str):
+    return {"messages": db.list_messages(session_id)}
+
+@app.post("/db/sessions/{session_id}/messages")
+def db_add_message(session_id: str, req: MessageIn):
+    if not db.get_session(session_id):
+        db.create_session(session_id)
+    payload = req.model_dump(exclude={"extra"})
+    payload.update(req.extra)
+    db.insert_message(session_id, payload)
+    db.touch_session(session_id)
+    return {"ok": True}
+
+@app.put("/db/sessions/{session_id}/messages")
+def db_replace_messages(session_id: str, req: MessagesReplace):
+    if not db.get_session(session_id):
+        db.create_session(session_id)
+    items = []
+    for m in req.messages:
+        d = m.model_dump(exclude={"extra"})
+        d.update(m.extra)
+        items.append(d)
+    db.replace_messages(session_id, items)
+    return {"ok": True}
+
+# ---------- CSV 文件 ----------
+@app.get("/db/csv-files")
+def db_list_csv():
+    return {"files": db.list_csv_files()}
+
+@app.post("/db/csv-files")
+def db_upsert_csv(req: CSVFileIn):
+    db.upsert_csv_file(req.id, req.name, req.headers, req.rows, req.createdAt)
+    return {"ok": True}
+
+@app.delete("/db/csv-files/{file_id}")
+def db_delete_csv(file_id: str):
+    db.delete_csv_file(file_id)
+    return {"ok": True}
+
+# ---------- AI 报告 ----------
+@app.get("/db/reports/{file_id}")
+def db_get_report(file_id: str):
+    return {"content": db.get_report(file_id)}
+
+@app.get("/db/reports")
+def db_list_reports():
+    return {"reports": db.list_reports()}
+
+@app.post("/db/reports/{file_id}")
+def db_save_report(file_id: str, req: ReportIn):
+    db.save_report(file_id, req.content)
+    return {"ok": True}
+
+@app.delete("/db/reports/{file_id}")
+def db_delete_report(file_id: str):
+    db.delete_report(file_id)
+    return {"ok": True}
+
+# ---------- 知识库元数据 ----------
+@app.get("/db/kb/meta")
+def db_kb_meta():
+    return {"items": db.list_kb_meta()}
+
+@app.get("/db/kb/{kb_name}/documents")
+def db_kb_docs(kb_name: str):
+    return {"items": db.list_kb_documents(kb_name)}
+
+
+# =====================================================================
 #  健康检查
 # =====================================================================
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "RAGent Workbench API", "kbs": kb_manager.list_kbs()}
+    return {"status": "ok", "service": "RAGent Workbench API", "kbs": kb_manager.list_kbs(),
+            "database": "sqlite"}

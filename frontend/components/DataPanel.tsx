@@ -4,6 +4,7 @@ import { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import ReactECharts from 'echarts-for-react';
 import debounce from 'lodash.debounce';
 import { DataTableVirtual } from './DataTableVirtual';
+import { authHeaders } from '@/lib/auth-api';
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table';
@@ -241,7 +242,7 @@ export default function DataPanel({ file, collapsed, onToggle }: DataPanelProps)
     try {
       const response = await fetch('/api/csv-report', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         signal: controller.signal,
         body: JSON.stringify({
           fileName: file.name,

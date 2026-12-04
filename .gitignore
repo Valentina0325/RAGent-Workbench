@@ -29,6 +29,8 @@ backend/test/
 .workbuddy/
 _ports.txt
 *.tmp
+# 论文材料、测试文档等 Markdown 一律不推送
+*.md
 
 # ========== IDE ==========
 .vscode/

@@ -5,6 +5,7 @@
  * 前端仍用 localStorage 做即时缓存以保证交互流畅，本模块负责两侧同步。
  */
 import type { Message } from '@/components/ChatMessage';
+import { authHeaders } from '@/lib/auth-api';
 
 export interface SessionRecord {
   id: string;
@@ -20,7 +21,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     cache: 'no-store',
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(init?.headers || {}) },
   });
   if (!res.ok) throw new Error(`DB API ${res.status}: ${path}`);
   return res.json();

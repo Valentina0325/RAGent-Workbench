@@ -190,12 +190,12 @@ class TestAPIEndpoints:
         resp = client.get("/")
         assert resp.status_code == 200
 
-    def test_kb_list(self, client):
-        resp = client.get("/kb/list")
+    def test_kb_list(self, client, auth_headers):
+        resp = client.get("/kb/list", headers=auth_headers)
         assert resp.status_code == 200
         data = resp.json()
         assert "kbs" in data or isinstance(data, list)
 
-    def test_kb_docs(self, client):
-        resp = client.get("/kb/项目/docs")
+    def test_kb_docs(self, client, auth_headers):
+        resp = client.get("/kb/项目/docs", headers=auth_headers)
         assert resp.status_code == 200

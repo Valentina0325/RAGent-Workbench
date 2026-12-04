@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useCallback, useEffect } from 'react';
+import { authHeaders } from '@/lib/auth-api';
 
 interface KBInfo {
   name: string;
@@ -101,7 +102,7 @@ export default function WorkbenchSidebar({
     });
 
     try {
-      const res = await fetch(`/api/kb/${encodeURIComponent(kbName)}/docs`);
+      const res = await fetch(`/api/kb/${encodeURIComponent(kbName)}/docs`, { headers: authHeaders() });
       const data = await res.json();
       if (data.documents) {
         const docs = Object.entries(data.documents as Record<string, number>).map(([source, count]) => ({

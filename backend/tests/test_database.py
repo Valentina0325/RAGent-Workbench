@@ -113,28 +113,31 @@ class TestDBRestAPI:
         import main
         cls.client = TestClient(main.app)
 
-    def test_db_session_endpoints(self):
+    def test_db_session_endpoints(self, auth_headers):
         c = self.client
-        assert c.post("/db/sessions", json={"id": "api-s1", "title": "接口测试"}).status_code == 200
-        assert any(s["id"] == "api-s1" for s in c.get("/db/sessions").json()["sessions"])
+        assert c.post("/db/sessions", json={"id": "api-s1", "title": "接口测试"},
+                      headers=auth_headers).status_code == 200
+        assert any(s["id"] == "api-s1" for s in
+                   c.get("/db/sessions", headers=auth_headers).json()["sessions"])
         c.post("/db/sessions/api-s1/messages", json={
             "id": "api-m1", "role": "user", "content": "你好", "type": "text",
             "timestamp": 1, "extra": {"intent": "chat"},
-        })
-        msgs = c.get("/db/sessions/api-s1/messages").json()["messages"]
+        }, headers=auth_headers)
+        msgs = c.get("/db/sessions/api-s1/messages", headers=auth_headers).json()["messages"]
         assert msgs[0]["meta"]["intent"] == "chat"
-        assert c.delete("/db/sessions/api-s1").status_code == 200
+        assert c.delete("/db/sessions/api-s1", headers=auth_headers).status_code == 200
 
-    def test_db_csv_and_report_endpoints(self):
+    def test_db_csv_and_report_endpoints(self, auth_headers):
         c = self.client
         c.post("/db/csv-files", json={
             "id": "api-f1", "name": "api.csv", "headers": ["x"], "rows": [{"x": 1}],
-        })
-        assert any(f["id"] == "api-f1" for f in c.get("/db/csv-files").json()["files"])
-        c.post("/db/reports/api-f1", json={"content": "接口报告"})
-        assert c.get("/db/reports/api-f1").json()["content"] == "接口报告"
-        c.delete("/db/reports/api-f1")
-        c.delete("/db/csv-files/api-f1")
+        }, headers=auth_headers)
+        assert any(f["id"] == "api-f1" for f in
+                   c.get("/db/csv-files", headers=auth_headers).json()["files"])
+        c.post("/db/reports/api-f1", json={"content": "接口报告"}, headers=auth_headers)
+        assert c.get("/db/reports/api-f1", headers=auth_headers).json()["content"] == "接口报告"
+        c.delete("/db/reports/api-f1", headers=auth_headers)
+        c.delete("/db/csv-files/api-f1", headers=auth_headers)
 
     def test_health_reports_sqlite(self):
         assert self.client.get("/").json()["database"] == "sqlite"

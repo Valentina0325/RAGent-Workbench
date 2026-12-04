@@ -2,7 +2,7 @@
 # 统一对话接口 + 多知识库管理 + 文档上传 + SSE流式响应 + Agent多步规划
 
 import chromadb
-from fastapi import FastAPI, UploadFile, File, Form
+from fastapi import FastAPI, UploadFile, File, Form, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import requests
@@ -77,88 +77,95 @@ class KBManager:
         self._chunks_cache = {}
 
     @staticmethod
-    def _safe_name(name):
-        """将中文知识库名转为 ChromaDB 合法集合名（hex 编码）"""
-        if re.match(r'^[a-zA-Z0-9._-]+$', name):
-            return name  # 纯 ASCII 直接用
-        return 'kb_' + name.encode('utf-8').hex()
+    def _safe_name(name, user_id=db.LEGACY_USER_ID):
+        """将知识库名转为 ChromaDB 合法集合名；非 legacy 用户加专属前缀实现隔离。"""
+        full = name if user_id == db.LEGACY_USER_ID else f"u-{user_id}-{name}"
+        if re.match(r'^[a-zA-Z0-9._-]+$', full):
+            return full  # 纯 ASCII 直接用
+        return 'kb_' + full.encode('utf-8').hex()
 
     @staticmethod
-    def _display_name(safe):
-        """将 ChromaDB 集合名还原为显示名"""
+    def _display_name(safe, user_id=db.LEGACY_USER_ID):
+        """还原显示名；若集合不属于该用户返回 None。"""
+        raw = safe
         if safe.startswith('kb_'):
             try:
-                return bytes.fromhex(safe[3:]).decode('utf-8')
+                raw = bytes.fromhex(safe[3:]).decode('utf-8')
             except Exception:
                 pass
-        return safe
+        if user_id != db.LEGACY_USER_ID:
+            prefix = f"u-{user_id}-"
+            return raw[len(prefix):] if raw.startswith(prefix) else None
+        # legacy 只认不带用户前缀的旧集合；带 u-<user_id>- 前缀的归其真实用户
+        if re.match(r'^u-u?_?[0-9a-f]{16}-', raw):
+            return None
+        return raw
 
-    def _collection(self, display_name):
-        safe = self._safe_name(display_name)
+    def _collection(self, display_name, user_id=db.LEGACY_USER_ID):
+        safe = self._safe_name(display_name, user_id)
         return self.client.get_or_create_collection(name=safe)
 
-    def list_kbs(self):
-        cols = self.client.list_collections()
+    def list_kbs(self, user_id=db.LEGACY_USER_ID):
+        """以 SQLite 元数据为准列出当前用户的知识库，避免跨用户串库。"""
         result = []
-        for c in cols:
-            safe = c if isinstance(c, str) else c.name
-            display = self._display_name(safe)
+        for row in db.list_kb_meta(user_id):
+            safe = row["name"]
             try:
-                col = self.client.get_collection(safe)
-                count = col.count()
+                count = self.client.get_collection(safe).count()
             except Exception:
                 count = 0
-            result.append({"name": display, "chunk_count": count})
+            result.append({"name": row["display_name"], "chunk_count": count})
         return result
 
-    def create_kb(self, name):
-        self._collection(name)
+    def create_kb(self, name, user_id=db.LEGACY_USER_ID):
+        self._collection(name, user_id)
         try:
-            db.upsert_kb(self._safe_name(name), name, 0)
+            db.upsert_kb(self._safe_name(name, user_id), name, 0, user_id)
         except Exception as e:
             print(f"⚠️ KB元数据写入失败: {e}")
         return True
 
-    def delete_kb(self, name):
+    def delete_kb(self, name, user_id=db.LEGACY_USER_ID):
         try:
-            safe = self._safe_name(name)
+            safe = self._safe_name(name, user_id)
             self.client.delete_collection(name=safe)
-            self._bm25_cache.pop(name, None)
-            self._chunks_cache.pop(name, None)
+            key = f"{user_id}:{name}"
+            self._bm25_cache.pop(key, None)
+            self._chunks_cache.pop(key, None)
             try:
-                db.delete_kb(safe)
+                db.delete_kb(safe, user_id)
             except Exception as e:
                 print(f"⚠️ KB元数据删除失败: {e}")
             return True, ""
         except Exception as e:
             return False, str(e)
 
-    def upload_document(self, kb_name, text, source_name=""):
-        col = self._collection(kb_name)
+    def upload_document(self, kb_name, text, source_name="", user_id=db.LEGACY_USER_ID):
+        col = self._collection(kb_name, user_id)
         chunks = self._chunk_text(text)
         if not chunks:
             return 0
         embeddings = self.model.encode(chunks, normalize_embeddings=True, show_progress_bar=False).tolist()
-        safe = self._safe_name(kb_name)
+        safe = self._safe_name(kb_name, user_id)
         ids = [f"{safe}_{source_name}_{i}" for i in range(len(chunks))]
         metadatas = [{"source": source_name, "chunk_index": i} for i in range(len(chunks))]
         col.upsert(ids=ids, embeddings=embeddings, documents=chunks, metadatas=metadatas)
         # 清除缓存
-        self._bm25_cache.pop(kb_name, None)
-        self._chunks_cache.pop(kb_name, None)
+        key = f"{user_id}:{kb_name}"
+        self._bm25_cache.pop(key, None)
+        self._chunks_cache.pop(key, None)
         # 同步关系型数据库中的知识库与文档元数据
         try:
-            safe = self._safe_name(kb_name)
-            db.upsert_kb(safe, kb_name, col.count())
+            db.upsert_kb(safe, kb_name, col.count(), user_id)
             doc_id = hashlib.md5(f"{safe}_{source_name}".encode()).hexdigest()
-            db.upsert_kb_document(doc_id, safe, source_name, len(chunks))
+            db.upsert_kb_document(doc_id, safe, source_name, len(chunks), user_id)
         except Exception as e:
             print(f"⚠️ 文档元数据写入失败: {e}")
         return len(chunks)
 
-    def query(self, kb_name, question, top_k=3):
-        col = self._collection(kb_name)
-        cached = self._get_chunks(kb_name, col)
+    def query(self, kb_name, question, top_k=3, user_id=db.LEGACY_USER_ID):
+        col = self._collection(kb_name, user_id)
+        cached = self._get_chunks(kb_name, col, user_id)
         chunks = cached["documents"]
         metas = cached["metadatas"] or [{} for _ in chunks]
         ids = cached["ids"]
@@ -176,7 +183,7 @@ class KBManager:
         vector_scores = np.array([1 / (1 + id2dist.get(cid, 10.0)) for cid in ids])
 
         query_tokens = list(jieba.cut(question))
-        bm25 = self._get_bm25(kb_name, chunks)
+        bm25 = self._get_bm25(kb_name, chunks, user_id)
         bm25_scores = np.array(bm25.get_scores(query_tokens))
 
         vec_norm = self._normalize(vector_scores)
@@ -193,6 +200,10 @@ class KBManager:
                 "source": meta.get("source", "未知"),
                 "chunk_index": int(meta.get("chunk_index", -1)),
                 "score": round(float(combined[i]), 4),
+                # 绝对相似度（向量 1/(1+距离)），不受 min-max 相对归一化影响，
+                # 用于逐条判断该片段是否真的与问题相关
+                "abs_score": round(float(vector_scores[i]), 4),
+                "rel_score": round(float(1 - id2dist.get(ids[i], 2.0) / 2.0), 4),
             })
         return contexts, sources
 
@@ -244,21 +255,23 @@ class KBManager:
             chunks.append('\n'.join(cur))
         return chunks
 
-    def _get_chunks(self, kb_name, col):
-        if kb_name not in self._chunks_cache:
+    def _get_chunks(self, kb_name, col, user_id=db.LEGACY_USER_ID):
+        key = f"{user_id}:{kb_name}"
+        if key not in self._chunks_cache:
             data = col.get()
-            self._chunks_cache[kb_name] = {
+            self._chunks_cache[key] = {
                 "ids": data.get("ids", []),
                 "documents": data.get("documents", []),
                 "metadatas": data.get("metadatas", []),
             }
-        return self._chunks_cache[kb_name]
+        return self._chunks_cache[key]
 
-    def _get_bm25(self, kb_name, chunks):
-        if kb_name not in self._bm25_cache:
+    def _get_bm25(self, kb_name, chunks, user_id=db.LEGACY_USER_ID):
+        key = f"{user_id}:{kb_name}"
+        if key not in self._bm25_cache:
             tokenized = [list(jieba.cut(c)) for c in chunks]
-            self._bm25_cache[kb_name] = BM25Okapi(tokenized)
-        return self._bm25_cache[kb_name]
+            self._bm25_cache[key] = BM25Okapi(tokenized)
+        return self._bm25_cache[key]
 
     @staticmethod
     def _normalize(arr):
@@ -283,13 +296,101 @@ except FileNotFoundError:
     print("ℹ️ chunks.json 不存在，默认知识库为空")
 
 
+# ---------- 补齐孤儿集合元数据，保证升级后仍可见（绝不覆盖已有归属） ----------
+def _register_legacy_collections():
+    """只为「向量库存在但 SQLite 无登记」的孤儿集合补元数据。
+
+    注意：早期版本用 upsert 且只按 legacy 用户判断已知集合，导致每次启动都会
+    把已归属真实用户的知识库重新写成 legacy，表现为「重启后知识库凭空消失」。
+    现改为：跨用户收集全部已登记集合名，只 insert-if-missing。
+    """
+    try:
+        known = set(db.list_all_kb_names())
+        for c in chroma_client.list_collections():
+            safe = c if isinstance(c, str) else c.name
+            if safe in known or safe == "docs":
+                continue
+            # 带真实用户前缀的集合，按前缀还原归属，而不是一律塞给 legacy
+            m = re.match(r'^(u-(u?_?[0-9a-f]{16})-.*)$', safe)
+            if m:
+                owner = m.group(2)
+                if not owner.startswith("u_"):
+                    owner = "u_" + owner  # u-<hex> -> u_<hex>
+                display = KBManager._display_name(safe, owner)
+                if display is None:
+                    display = safe
+                user_id = owner
+            elif safe.startswith("kb_"):
+                # 中文名 hex 编码的旧集合，尝试解出显示名后归 legacy
+                display = KBManager._display_name(safe, db.LEGACY_USER_ID)
+                if display is None:
+                    continue
+                user_id = db.LEGACY_USER_ID
+            else:
+                display = safe
+                user_id = db.LEGACY_USER_ID
+            try:
+                count = chroma_client.get_collection(safe).count()
+            except Exception:
+                count = 0
+            db.insert_kb_if_missing(safe, display, count, user_id)
+    except Exception as e:
+        print(f"⚠️ 孤儿知识库归属失败: {e}")
+
+
+_register_legacy_collections()
+
+
+# ---------- 登录鉴权依赖 ----------
+def current_user(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    """从 Authorization: Bearer <token> 解析当前用户；未登录或令牌失效返回 401。"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="请先登录")
+    token = authorization[7:].strip()
+    user = db.get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="登录已失效，请重新登录")
+    return user
+
+
+def _token_of(authorization: Optional[str]) -> str:
+    return (authorization or "").replace("Bearer ", "", 1).strip()
+
+
 # =====================================================================
 #  工具函数
 # =====================================================================
+_WEEKDAYS_CN = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+# 相对日期映射：按用户口径，'大后天'与'后天'同为 +2 天
+_RELATIVE_DAYS = [
+    ("大后天", 2),
+    ("外后天", 3),
+    ("后天", 2),
+    ("明天|明日|明儿", 1),
+    ("今天|今日|当前|现在", 0),
+]
+
+
+def _relative_date_text(question: str, now: datetime.datetime = None):
+    """返回 (命中的词, 'X月X日，星期X')；不命中返回 (None, None)。"""
+    now = now or datetime.datetime.now()
+    for pattern, offset in _RELATIVE_DAYS:
+        m = re.search(pattern, question or "")
+        if m:
+            d = now + datetime.timedelta(days=offset)
+            return m.group(0), f"{d.month}月{d.day}日，{_WEEKDAYS_CN[d.weekday()]}"
+    return None, None
+
+
 def get_current_time():
+    """返回当前时间，并附带已算好的相对日期，供 LLM 直接引用，避免自行推算出错。"""
     now = datetime.datetime.now()
-    weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-    return now.strftime(f"%Y年%m月%d日 {weekdays[now.weekday()]} %H:%M:%S")
+    lines = [now.strftime(f"%Y年%m月%d日 {_WEEKDAYS_CN[now.weekday()]} %H:%M:%S")]
+    lines.append("相对日期（请直接引用，禁止自行推算）：")
+    for label, offset in (("今天", 0), ("明天", 1), ("后天", 2), ("大后天", 2)):
+        d = now + datetime.timedelta(days=offset)
+        lines.append(f"{label}={d.month}月{d.day}日 {_WEEKDAYS_CN[d.weekday()]}")
+    return "\n".join(lines)
 
 def get_weather(city: str, day: str = "today"):
     """基于城市名和日期生成确定性天气数据（真实 API 可替换此处）
@@ -341,8 +442,9 @@ def _extract_city(text: str) -> str:
         return m2.group(1)
     return "北京"
 
-def query_knowledge_base(question: str, kb_name: str = "docs"):
-    contexts, sources = kb_manager.query(kb_name, question, top_k=2)
+def query_knowledge_base(question: str, kb_name: str = "docs",
+                         user_id: str = db.LEGACY_USER_ID):
+    contexts, sources = kb_manager.query(kb_name, question, top_k=2, user_id=user_id)
     if not contexts:
         return "知识库中暂无相关信息。"
     return contexts[0] if contexts else "未找到相关内容。"
@@ -449,6 +551,43 @@ def detect_intent(message, has_csv=False, has_kb=False):
     return 'agent'
 
 
+# ---- 数据分析兜底判定：避免把日期/天气/常识问题误判为 CSV 数据分析 ----
+# 明确的"非数据分析"主题：命中即不强制走 analyze_csv
+_NON_DATA_TOPICS = (
+    '农历', '阳历', '公历', '阴历', '节气', '生肖', '属相', '星座', '节日',
+    '天气', '下雨', '下雪', '气温', '温度', '刮风', '带伞', '雾霾',
+    '星期', '周几', '礼拜', '几点', '几号', '日期', '时间', '现在', '今天', '明天', '后天',
+    '你好', '你是谁', '谢谢', '再见', '讲个笑话', '写一首', '写一段', '翻译',
+)
+# 真正指向数据查询的强信号（出现这些词才认为需要读取 CSV 真实数据）
+_DATA_QUERY_SIGNALS = (
+    '最大', '最小', '平均', '均值', '总和', '总共', '合计', '统计', '排名', '排序',
+    '最多', '最少', '最高', '最低', '中位数', '占比', '分布', '对比',
+    '这份数据', '这张表', '表中', '数据里', '文件里', 'csv', 'CSV',
+    '柱状图', '饼图', '折线图', '散点图', '画个图', '画一张', '可视化', '图表',
+)
+
+
+def _should_force_analyze_csv(message: str) -> bool:
+    """判断一个含 CSV 上下文的问题是否必须强制走数据分析兜底。
+
+    规则：
+    1. 命中明确非数据主题（农历/天气/日期/常识等）→ 直接返回 False；
+    2. 命中数据查询强信号 → 返回 True；
+    3. 针对上一轮数据结论的短追问（"直接告诉我"等）→ 返回 True；
+    4. 其余情况 → 返回 False（交给 LLM 已规划的工具，不额外插入图表）。
+    """
+    msg = (message or '').strip()
+    if not msg:
+        return False
+    if any(topic in msg for topic in _NON_DATA_TOPICS):
+        return False
+    if any(sig in msg for sig in _DATA_QUERY_SIGNALS):
+        return True
+    followup_words = ('告诉我', '直接说', '直接告诉', '具体', '结果呢', '所以呢', '到底')
+    return len(msg) <= 20 and any(w in msg for w in followup_words)
+
+
 # ---- 检索先行：知识库相关度判定（问题与检索内容的内容词重叠） ----
 _KB_STOPWORDS = {
     '什么', '怎么', '怎样', '如何', '为什么', '是不是', '有没有', '可以', '需要', '应该', '哪些',
@@ -481,6 +620,44 @@ def _kb_hit(question, contexts):
         if q_words & _kb_content_words(c):
             return True
     return False
+
+
+# 逐条相关性阈值：使用向量绝对相似度 1/(1+L2距离)，不依赖会虚高的 min-max 归一化。
+# bge 归一化向量下，相关问题距离约 0.6~0.9（abs≈0.53~0.63），无关约 1.0 以上（abs<0.5）。
+_KB_ABS_MIN = 0.5
+# 相对领先门槛：只保留与最高分差距不超过该值的片段。
+# 固定绝对阈值会放进大量"擦边命中"片段（如问"时间管理法"却引用含"时间"二字的急救/睡眠段落）。
+_KB_REL_MARGIN = 0.05
+
+
+def _filter_kb_relevant(question, contexts, sources, min_abs=_KB_ABS_MIN, max_items=3):
+    """逐条判断检索片段是否真的与问题相关，只保留达标条目，按相关度降序，最多 max_items 条。
+
+    返回 (contexts, sources)；sources 中的 score 改为绝对相关度（0~1），供前端如实显示百分比。
+    全部不达标时返回 ([], [])，由调用方转入"知识库暂无相关内容，直接使用 AI"路径。
+    """
+    # 只用向量绝对相似度判定，不再给关键词命中加成——"时间""方法"这类通用词
+    # 会让无关片段虚高，正是"问时间管理却引用急救/睡眠段落"的来源。
+    scored = []
+    for ctx, src in zip(contexts, sources):
+        abs_score = float(src.get("abs_score", 0))
+        scored.append((abs_score, ctx, src))
+
+    if not scored:
+        return [], []
+
+    # 双重门槛：① 绝对相似度达标 ② 与最高分差距不超过 _KB_REL_MARGIN。
+    # ①防止无关内容进门，②剔除"擦边命中"——例如问时间管理时，含"时间"二字的
+    # 急救/睡眠段落 abs 仅 0.49~0.52，明显低于真正相关的 0.58。
+    top = max(s[0] for s in scored)
+    cutoff = max(min_abs, top - _KB_REL_MARGIN)
+    kept = []
+    for rel, ctx, src in scored:
+        if rel >= cutoff:
+            kept.append((rel, ctx, dict(src, score=round(rel, 4))))
+    kept.sort(key=lambda x: x[0], reverse=True)
+    kept = kept[:max_items]
+    return [c for _, c, _ in kept], [s for _, _, s in kept]
 
 
 def _compute_data_facts(csv_ctx):
@@ -656,8 +833,8 @@ class RAGRequest(BaseModel):
     kb_name: str = "docs"
 
 @app.post("/rag")
-def rag_query(req: RAGRequest):
-    contexts, sources = kb_manager.query(req.kb_name, req.question, top_k=2)
+def rag_query(req: RAGRequest, user: Dict[str, Any] = Depends(current_user)):
+    contexts, sources = kb_manager.query(req.kb_name, req.question, top_k=2, user_id=user["id"])
     if not contexts:
         return {"answer": "知识库为空，请先上传文档。", "sources": []}
     prompt = f"基于以下信息回答用户问题：\n\n" + "\n\n".join(contexts) + f"\n\n问题：{req.question}\n回答："
@@ -671,13 +848,13 @@ class PlanRequest(BaseModel):
     message: str
 
 @app.post("/plan")
-def plan_execute(req: PlanRequest):
+def plan_execute(req: PlanRequest, user: Dict[str, Any] = Depends(current_user)):
     """旧的规划接口（非流式），保持兼容"""
     user_msg = req.message
     plan_prompt = f"""你是一个任务规划专家。用户需求：{user_msg}
 
 可用工具：
-- get_current_time: 获取当前日期、星期和具体时间（返回值已包含星期X），无需参数。凡涉及今天几号、星期几、周几、礼拜几、日期、现在几点，都必须用它。
+- get_current_time: 获取当前日期、星期和具体时间，并附带今天/明天/后天/大后天已算好的日期与星期，无需参数。凡涉及今天几号、星期几、周几、礼拜几、日期、现在几点、相对日期，都必须用它；相对日期必须直接引用工具返回值，禁止自行加减天数或推断星期。
 - get_weather: 获取城市天气，参数 {{"city": "城市名", "day": "today|tomorrow|day_after_tomorrow"}}。根据用户提到的时间填写 day。
 - query_knowledge_base: 从知识库检索信息，参数 {{"question": "问题"}}。
 
@@ -716,7 +893,7 @@ def plan_execute(req: PlanRequest):
             elif tool == "get_weather":
                 res = get_weather(args.get("city", "未知"), args.get("day", "today"))
             elif tool == "query_knowledge_base":
-                res = query_knowledge_base(args.get("question", ""))
+                res = query_knowledge_base(args.get("question", ""), user_id=user["id"])
             else:
                 res = f"不支持的工具: {tool}"
         except Exception as e:
@@ -726,7 +903,11 @@ def plan_execute(req: PlanRequest):
     summary_prompt = f"用户需求：{user_msg}\n\n执行步骤与结果：\n" + \
         "\n".join([f"- {r['tool']}({json.dumps(r['args'], ensure_ascii=False)}): {r['result']}" for r in results]) + \
         "\n\n请根据以上结果，用自然语言连贯地回应用户。不要重复列出步骤。"
-    final_answer = call_llm(summary_prompt)
+    # 相对日期确定性回答：不让 LLM 自行推算星期和日期
+    label, date_text = (None, None)
+    if any(r["tool"] == "get_current_time" for r in results):
+        label, date_text = _relative_date_text(user_msg)
+    final_answer = f"{label}是{date_text}。" if label and date_text else call_llm(summary_prompt)
     return {"plan": steps, "results": results, "final_answer": final_answer}
 
 
@@ -734,9 +915,80 @@ def plan_execute(req: PlanRequest):
 #  API 端点 —— 新接口
 # =====================================================================
 
+# ---- 注册 / 登录 / 退出 ----
+class AuthRegister(BaseModel):
+    username: str
+    phone: str
+    password: str
+
+
+class AuthLogin(BaseModel):
+    username: str
+    phone: str
+    password: str
+
+
+class AuthBindPhone(BaseModel):
+    username: str
+    password: str
+    phone: str
+
+
+@app.post("/auth/register")
+def auth_register(req: AuthRegister):
+    try:
+        user = db.create_user(req.username, req.phone, req.password)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"token": db.create_token(user["id"]), "user": user}
+
+
+@app.post("/auth/login")
+def auth_login(req: AuthLogin):
+    existing = db.get_user_by_username(req.username)
+    # 未注册账号（含历史数据容器用户）给出明确提示，不与密码错误混为一谈
+    if not existing or existing.get("id") == db.LEGACY_USER_ID:
+        raise HTTPException(status_code=404, detail="该账号尚未注册，请先注册后再登录")
+    # 升级前创建的老账号没有手机号，引导先绑定再登录
+    if not existing.get("phone"):
+        raise HTTPException(status_code=409, detail="该账号尚未绑定手机号，请先绑定后再登录")
+    try:
+        mobile = db.normalize_phone(req.phone)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if existing["phone"] != mobile:
+        raise HTTPException(status_code=401, detail="手机号与账号不匹配，请重新输入")
+    user = db.authenticate_user(req.username, mobile, req.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="密码错误，请重新输入")
+    return {"token": db.create_token(user["id"]), "user": user}
+
+
+@app.post("/auth/bind-phone")
+def auth_bind_phone(req: AuthBindPhone):
+    """老账号补绑手机号：用户名 + 密码验证通过后绑定，并自动登录。"""
+    try:
+        user = db.bind_phone(req.username, req.password, req.phone)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"token": db.create_token(user["id"]), "user": user}
+
+
+@app.get("/auth/me")
+def auth_me(user: Dict[str, Any] = Depends(current_user)):
+    return {"user": user}
+
+
+@app.post("/auth/logout")
+def auth_logout(authorization: Optional[str] = Header(default=None)):
+    db.delete_token(_token_of(authorization))
+    return {"ok": True}
+
+
 # ---- 文档上传 ----
 @app.post("/upload-doc")
-async def upload_document(file: UploadFile = File(...), kb_name: str = Form("default")):
+async def upload_document(file: UploadFile = File(...), kb_name: str = Form("default"),
+                          user: Dict[str, Any] = Depends(current_user)):
     if not file.filename:
         return {"error": "未提供文件"}
     content = await file.read()
@@ -752,7 +1004,7 @@ async def upload_document(file: UploadFile = File(...), kb_name: str = Form("def
             return {"error": f"不支持的文件格式：{file.filename}，请上传 PDF、TXT 或 MD 文件"}
         if not text or not text.strip():
             return {"error": "文件内容为空"}
-        chunk_count = kb_manager.upload_document(kb_name, text, file.filename)
+        chunk_count = kb_manager.upload_document(kb_name, text, file.filename, user["id"])
         return {"success": True, "chunks": chunk_count, "kb_name": kb_name, "file_name": file.filename}
     except Exception as e:
         return {"error": f"文档处理失败: {str(e)}"}
@@ -762,27 +1014,27 @@ class CreateKBRequest(BaseModel):
     name: str
 
 @app.get("/kb/list")
-def list_kbs():
-    return {"kbs": kb_manager.list_kbs()}
+def list_kbs(user: Dict[str, Any] = Depends(current_user)):
+    return {"kbs": kb_manager.list_kbs(user["id"])}
 
 @app.post("/kb/create")
-def create_kb(req: CreateKBRequest):
+def create_kb(req: CreateKBRequest, user: Dict[str, Any] = Depends(current_user)):
     name = req.name.strip()
     if not name:
         return {"error": "知识库名称不能为空"}
-    kb_manager.create_kb(name)
+    kb_manager.create_kb(name, user["id"])
     return {"success": True, "name": name}
 
 @app.delete("/kb/{name}")
-def delete_kb(name: str):
-    ok, msg = kb_manager.delete_kb(name)
+def delete_kb(name: str, user: Dict[str, Any] = Depends(current_user)):
+    ok, msg = kb_manager.delete_kb(name, user["id"])
     if not ok:
         return {"error": msg}
     return {"success": True}
 
 @app.get("/kb/{name}/docs")
-def get_kb_docs(name: str):
-    col = kb_manager._collection(name)
+def get_kb_docs(name: str, user: Dict[str, Any] = Depends(current_user)):
+    col = kb_manager._collection(name, user["id"])
     data = col.get(include=["metadatas", "documents"])
     docs = {}
     for i, meta in enumerate(data.get('metadatas', [])):
@@ -793,11 +1045,12 @@ def get_kb_docs(name: str):
     return {"name": name, "total": len(data.get('documents', [])), "documents": docs}
 
 @app.get("/kb/{name}/doc-content")
-def get_kb_doc_content(name: str, source: str = ""):
+def get_kb_doc_content(name: str, source: str = "",
+                       user: Dict[str, Any] = Depends(current_user)):
     """获取某知识库下指定文档的所有片段内容（含分片索引，用于引用定位高亮）"""
     if not source:
         return {"error": "缺少 source 参数"}
-    col = kb_manager._collection(name)
+    col = kb_manager._collection(name, user["id"])
     data = col.get(include=["metadatas", "documents"])
     items = []
     for i, meta in enumerate(data.get('metadatas', [])):
@@ -907,7 +1160,7 @@ class ChatRequest(BaseModel):
     history: list = []  # 多轮对话历史 [{role, content}]
 
 @app.post("/chat/stream")
-def chat_stream(req: ChatRequest):
+def chat_stream(req: ChatRequest, user: Dict[str, Any] = Depends(current_user)):
     """统一对话接口 —— SSE 流式返回（Agent 通用入口 + 多轮上下文）"""
 
     def sse(data):
@@ -926,20 +1179,32 @@ def chat_stream(req: ChatRequest):
         yield sse({"type": "intent", "intent": intent})
 
         # ---- 检索先行：已选知识库时先实际检索一遍 ----
-        # 命中相关内容（关键词重叠）→ 展示引用来源并直接基于检索结果回答
-        # 未命中 → 转入下方智能规划
+        # 扩大召回后逐条做绝对相关度筛选：有几条达标就引用几条（0~3 条），
+        # 不再"命中一条就把前三名全展示"，避免把无关片段算作引用来源。
         if kb:
             yield sse({"type": "status", "content": "🔍 正在检索知识库..."})
-            kb_contexts, kb_sources = kb_manager.query(kb, msg, top_k=3)
-            if kb_contexts and _kb_hit(msg, kb_contexts):
+            raw_contexts, raw_sources = kb_manager.query(kb, msg, top_k=8, user_id=user["id"])
+            kb_contexts, kb_sources = _filter_kb_relevant(msg, raw_contexts, raw_sources)
+            if kb_contexts:
                 yield sse({"type": "sources", "sources": kb_sources, "kb": kb})
                 ref_text = "\n\n".join([f"[{j+1}] {c}" for j, c in enumerate(kb_contexts)])
-                prompt = f"以下是从知识库检索到的参考资料（带编号）：\n\n{ref_text}\n\n问题：{msg}\n\n请基于参考资料回答。注意：不要在回答中添加 [1]、[2] 之类的引用编号，直接用自然语言作答。若参考资料与问题实际无关，请直接说明并基于通用知识回答。回答："
+                prompt = f"以下是从知识库检索到的参考资料（带编号）：\n\n{ref_text}\n\n问题：{msg}\n\n请严格基于参考资料回答，参考资料之外的信息不要编造。若参考资料不足以完整回答，请说明资料中的信息有限。注意：不要在回答中添加 [1]、[2] 之类的引用编号，直接用自然语言作答。回答："
                 for token in stream_llm(prompt, history=history):
                     yield sse({"type": "token", "content": token})
                 yield sse({"type": "done"})
                 return
-            yield sse({"type": "status", "content": "知识库中未找到相关内容，转入智能规划..."})
+            # 无相关片段：时间/天气类仍交给规划器（工具能确定性回答）；
+            # 其余通用问题直接告知"知识库暂无相关内容"并用 AI 通用知识作答。
+            is_tool_query = any(k in msg for k in ('天气', '时间', '几点', '星期', '周几', '礼拜', '日期', '几号', '农历', '节气'))
+            if not is_tool_query:
+                yield sse({"type": "status", "content": "知识库中暂无相关内容，直接使用 AI 知识回答..."})
+                yield sse({"type": "token", "content": "知识库中暂无相关内容，通过网络搜索发现："})
+                ai_prompt = f"{msg}\n\n请用准确、简洁的语言直接回答上面的问题。"
+                for token in stream_llm(ai_prompt, history=history):
+                    yield sse({"type": "token", "content": token})
+                yield sse({"type": "done"})
+                return
+            yield sse({"type": "status", "content": "知识库中暂无相关内容，转入智能规划..."})
 
         # ---- Agent 多步规划（通用入口：天气/时间/知识库/CSV图表/日常问答） ----
         if intent == 'agent':
@@ -965,7 +1230,7 @@ def chat_stream(req: ChatRequest):
 {build_history_text(history)}
 
 可用工具：
-- get_current_time: 获取当前日期、星期和具体时间（返回值已包含星期X），无需参数。凡涉及今天几号、星期几、周几、礼拜几、日期、现在几点，都必须用它
+- get_current_time: 获取当前日期、星期和具体时间，并附带今天/明天/后天/大后天已算好的日期与星期，无需参数。凡涉及今天几号、星期几、周几、礼拜几、日期、现在几点、相对日期，都必须用它；相对日期必须直接引用工具返回值，禁止自行加减天数或推断星期
 - get_weather: 获取城市天气，参数 {{"city": "城市名", "day": "today|tomorrow|day_after_tomorrow"}}
 - analyze_csv: 对已加载的CSV数据进行统计分析并生成图表，参数 {{"goal": "分析目标描述"}}。适合查询数据的最值、平均值、总和、排名、占比、某个具体是谁等问题，以及画图、可视化、看分布趋势
 - llm_answer: 用通用知识直接回答问题，参数 {{"question": "用户原始问题"}}。适合日常问题、常识问答（如"番茄可以生吃吗"、"减脂期晚饭怎么吃"、"牙痛需要注意什么"）、聊天、写作等
@@ -1019,18 +1284,9 @@ def chat_stream(req: ChatRequest):
                 if any(kw in msg for kw in time_keywords) and not any(s.get("tool") == "get_current_time" for s in steps):
                     steps.insert(0, {"tool": "get_current_time", "args": {}})
 
-                # 数据分析兜底：涉及数据统计/最值/定位的问题必须走 analyze_csv（保证 AI 拿到真实数值）
+                # 数据分析兜底：仅当问题明确指向 CSV 数据时才补充，且必须排除日期/天气/常识等问题
                 if has_csv and not any(s.get("tool") == "analyze_csv" for s in steps):
-                    data_keywords = [
-                        '最大', '最小', '平均', '均值', '总和', '总共', '合计', '统计', '排名', '排序',
-                        '最多', '最少', '最高', '最低', '谁', '多少', '分布', '对比', '占比', '中位数',
-                        '数据', '表格', 'csv', 'CSV', '这份', '这张', '表中', '分析',
-                    ]
-                    # 针对上一轮数据结论的短追问（如"我要你直接告诉我"）继承数据分析意图
-                    followup_words = ['告诉我', '直接说', '直接告诉', '具体', '结果呢', '所以呢', '到底']
-                    is_data_q = any(kw in msg for kw in data_keywords)
-                    is_followup = len(msg) <= 20 and any(kw in msg for kw in followup_words)
-                    if is_data_q or is_followup:
+                    if _should_force_analyze_csv(msg):
                         steps.append({"tool": "analyze_csv", "args": {"goal": msg}})
 
                 # 无 CSV 时过滤掉 analyze_csv 步骤
@@ -1072,7 +1328,7 @@ def chat_stream(req: ChatRequest):
                             res = get_weather(args.get("city", "未知"), day)
                         elif tool == "search_knowledge_base":
                             q = args.get("question", msg)
-                            contexts, srcs = kb_manager.query(kb or "docs", q, top_k=3)
+                            contexts, srcs = kb_manager.query(kb or "docs", q, top_k=3, user_id=user["id"])
                             if contexts:
                                 yield sse({"type": "sources", "sources": srcs, "kb": kb or "docs"})
                                 res = "\n\n".join([f"[{j+1}] {c}" for j, c in enumerate(contexts)])
@@ -1095,7 +1351,7 @@ def chat_stream(req: ChatRequest):
                         elif tool == "query_knowledge_base":
                             # 兼容旧工具名
                             q = args.get("question", "")
-                            contexts, srcs = kb_manager.query(kb or "docs", q, top_k=3)
+                            contexts, srcs = kb_manager.query(kb or "docs", q, top_k=3, user_id=user["id"])
                             if contexts:
                                 yield sse({"type": "sources", "sources": srcs, "kb": kb or "docs"})
                                 res = "\n\n".join([f"[{j+1}] {c}" for j, c in enumerate(contexts)])
@@ -1122,8 +1378,13 @@ def chat_stream(req: ChatRequest):
                     results.append({"tool": tool, "args": args, "result": res})
                     yield sse({"type": "step_result", "result": {"tool": tool, "args": args, "result": res}, "index": i})
 
-                # 流式输出最终回答
-                if not skip_summary:
+                # 流式输出最终回答：相对日期直接采用后端确定性计算结果
+                label, date_text = (None, None)
+                if any(r["tool"] == "get_current_time" for r in results):
+                    label, date_text = _relative_date_text(msg)
+                if label and date_text:
+                    yield sse({"type": "token", "content": f"{label}是{date_text}。"})
+                elif not skip_summary:
                     yield sse({"type": "status", "content": "✍️ 正在汇总结果..."})
                     steps_text = "\n".join([
                         f"- {r['tool']}({json.dumps(r['args'], ensure_ascii=False)}): {r['result'][:800]}"
@@ -1207,97 +1468,104 @@ class ReportIn(BaseModel):
 
 # ---------- 会话 ----------
 @app.get("/db/sessions")
-def db_list_sessions():
-    return {"sessions": db.list_sessions()}
+def db_list_sessions(user: Dict[str, Any] = Depends(current_user)):
+    return {"sessions": db.list_sessions(user["id"])}
 
 @app.post("/db/sessions")
-def db_create_session(req: SessionCreate):
-    return db.create_session(req.id, req.title, req.createdAt)
+def db_create_session(req: SessionCreate, user: Dict[str, Any] = Depends(current_user)):
+    return db.create_session(req.id, req.title, req.createdAt, user["id"])
 
 @app.put("/db/sessions/{session_id}")
-def db_rename_session(session_id: str, req: SessionRename):
-    db.rename_session(session_id, req.title, req.updatedAt)
+def db_rename_session(session_id: str, req: SessionRename,
+                      user: Dict[str, Any] = Depends(current_user)):
+    db.rename_session(session_id, req.title, req.updatedAt, user["id"])
     return {"ok": True}
 
 @app.patch("/db/sessions/{session_id}/touch")
-def db_touch_session(session_id: str, updatedAt: Optional[int] = None):
-    db.touch_session(session_id, updatedAt)
+def db_touch_session(session_id: str, updatedAt: Optional[int] = None,
+                     user: Dict[str, Any] = Depends(current_user)):
+    db.touch_session(session_id, updatedAt, user["id"])
     return {"ok": True}
 
 @app.delete("/db/sessions/{session_id}")
-def db_delete_session(session_id: str):
-    db.delete_session(session_id)
+def db_delete_session(session_id: str, user: Dict[str, Any] = Depends(current_user)):
+    db.delete_session(session_id, user["id"])
     return {"ok": True}
 
 # ---------- 消息 ----------
 @app.get("/db/sessions/{session_id}/messages")
-def db_list_messages(session_id: str):
-    return {"messages": db.list_messages(session_id)}
+def db_list_messages(session_id: str, user: Dict[str, Any] = Depends(current_user)):
+    return {"messages": db.list_messages(session_id, user["id"])}
 
 @app.post("/db/sessions/{session_id}/messages")
-def db_add_message(session_id: str, req: MessageIn):
-    if not db.get_session(session_id):
-        db.create_session(session_id)
+def db_add_message(session_id: str, req: MessageIn,
+                   user: Dict[str, Any] = Depends(current_user)):
+    uid = user["id"]
+    if not db.get_session(session_id, uid):
+        db.create_session(session_id, user_id=uid)
     payload = req.model_dump(exclude={"extra"})
     payload.update(req.extra)
-    db.insert_message(session_id, payload)
-    db.touch_session(session_id)
+    db.insert_message(session_id, payload, uid)
+    db.touch_session(session_id, user_id=uid)
     return {"ok": True}
 
 @app.put("/db/sessions/{session_id}/messages")
-def db_replace_messages(session_id: str, req: MessagesReplace):
-    if not db.get_session(session_id):
-        db.create_session(session_id)
+def db_replace_messages(session_id: str, req: MessagesReplace,
+                        user: Dict[str, Any] = Depends(current_user)):
+    uid = user["id"]
+    if not db.get_session(session_id, uid):
+        db.create_session(session_id, user_id=uid)
     items = []
     for m in req.messages:
         d = m.model_dump(exclude={"extra"})
         d.update(m.extra)
         items.append(d)
-    db.replace_messages(session_id, items)
+    db.replace_messages(session_id, items, uid)
     return {"ok": True}
 
 # ---------- CSV 文件 ----------
 @app.get("/db/csv-files")
-def db_list_csv():
-    return {"files": db.list_csv_files()}
+def db_list_csv(user: Dict[str, Any] = Depends(current_user)):
+    return {"files": db.list_csv_files(user["id"])}
 
 @app.post("/db/csv-files")
-def db_upsert_csv(req: CSVFileIn):
-    db.upsert_csv_file(req.id, req.name, req.headers, req.rows, req.createdAt)
+def db_upsert_csv(req: CSVFileIn, user: Dict[str, Any] = Depends(current_user)):
+    db.upsert_csv_file(req.id, req.name, req.headers, req.rows, req.createdAt, user["id"])
     return {"ok": True}
 
 @app.delete("/db/csv-files/{file_id}")
-def db_delete_csv(file_id: str):
-    db.delete_csv_file(file_id)
+def db_delete_csv(file_id: str, user: Dict[str, Any] = Depends(current_user)):
+    db.delete_csv_file(file_id, user["id"])
     return {"ok": True}
 
 # ---------- AI 报告 ----------
 @app.get("/db/reports/{file_id}")
-def db_get_report(file_id: str):
-    return {"content": db.get_report(file_id)}
+def db_get_report(file_id: str, user: Dict[str, Any] = Depends(current_user)):
+    return {"content": db.get_report(file_id, user["id"])}
 
 @app.get("/db/reports")
-def db_list_reports():
-    return {"reports": db.list_reports()}
+def db_list_reports(user: Dict[str, Any] = Depends(current_user)):
+    return {"reports": db.list_reports(user["id"])}
 
 @app.post("/db/reports/{file_id}")
-def db_save_report(file_id: str, req: ReportIn):
-    db.save_report(file_id, req.content)
+def db_save_report(file_id: str, req: ReportIn,
+                   user: Dict[str, Any] = Depends(current_user)):
+    db.save_report(file_id, req.content, user["id"])
     return {"ok": True}
 
 @app.delete("/db/reports/{file_id}")
-def db_delete_report(file_id: str):
-    db.delete_report(file_id)
+def db_delete_report(file_id: str, user: Dict[str, Any] = Depends(current_user)):
+    db.delete_report(file_id, user["id"])
     return {"ok": True}
 
 # ---------- 知识库元数据 ----------
 @app.get("/db/kb/meta")
-def db_kb_meta():
-    return {"items": db.list_kb_meta()}
+def db_kb_meta(user: Dict[str, Any] = Depends(current_user)):
+    return {"items": db.list_kb_meta(user["id"])}
 
 @app.get("/db/kb/{kb_name}/documents")
-def db_kb_docs(kb_name: str):
-    return {"items": db.list_kb_documents(kb_name)}
+def db_kb_docs(kb_name: str, user: Dict[str, Any] = Depends(current_user)):
+    return {"items": db.list_kb_documents(kb_name, user["id"])}
 
 
 # =====================================================================

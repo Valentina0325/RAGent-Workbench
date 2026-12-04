@@ -7,6 +7,8 @@ import WorkbenchSidebar from '@/components/WorkbenchSidebar';
 import ChatMessage, { type Message } from '@/components/ChatMessage';
 import DataPanel from '@/components/DataPanel';
 import * as dbApi from '@/lib/db-api';
+import { useRouter } from 'next/navigation';
+import { authHeaders, getCurrentUser, logout, type AuthUser } from '@/lib/auth-api';
 
 // ---- 类型 ----
 interface KBInfo {
@@ -158,16 +160,34 @@ export default function WorkbenchPage() {
   const [docUploadTrigger, setDocUploadTrigger] = useState(0);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState('');
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const router = useRouter();
+
+  useEffect(() => { setCurrentUser(getCurrentUser()); }, []);
+
+  // 小屏幕默认收起侧边栏，避免一进页面就被侧栏遮挡
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 768) setSidebarCollapsed(true);
+  }, []);
+
+  const handleLogout = async () => {
+    setShowLogoutConfirm(false);
+    await logout();
+    router.replace('/login');
+  };
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // 缓存初始化流程，避免严格模式下 effect 重放导致重复创建空对话
+  const initPromiseRef = useRef<Promise<void> | null>(null);
 
   const activeCSV = csvFiles.find(f => f.id === activeCSVId) || null;
 
   // ---- 加载知识库列表 ----
   const loadKBs = useCallback(async () => {
     try {
-      const res = await fetch('/api/kb/list');
+      const res = await fetch('/api/kb/list', { headers: authHeaders() });
       const data = await res.json();
       if (data.kbs) {
         setKBs(data.kbs);
@@ -186,102 +206,108 @@ export default function WorkbenchPage() {
 
   // ---- 初始化：优先从服务端数据库恢复，失败回退 localStorage 并迁移 ----
   useEffect(() => {
-    let cancelled = false;
-    const applyLoaded = (loaded: Session[]) => {
-      if (cancelled || loaded.length === 0) return;
-      loaded.sort((a, b) => b.updatedAt - a.updatedAt);
-      setSessions(loaded);
-      const active = loaded[0];
-      setActiveSessionId(active.id);
-      setMessages(active.messages || []);
-    };
-
-    (async () => {
-      let loaded: Session[] = [];
-      try {
-        // 1) 从服务端数据库恢复
-        const remote = await dbApi.fetchSessions();
-        if (remote.length > 0) {
-          loaded = remote as Session[];
-        }
-      } catch {
-        // 后端不可用时静默回退本地缓存
-      }
-
-      if (loaded.length === 0) {
-        // 2) 回退 localStorage
+    // 只跑一次初始化流程：严格模式下 effect 会重放，用 ref 缓存避免重复建空会话
+    if (!initPromiseRef.current) {
+      initPromiseRef.current = (async () => {
+        let loaded: Session[] = [];
         try {
-          const raw = localStorage.getItem('workbench_sessions');
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) loaded = parsed.filter(s => s && s.id);
+          // 1) 从服务端数据库恢复
+          const remote = await dbApi.fetchSessions();
+          if (remote.length > 0) {
+            loaded = remote as Session[];
+          }
+        } catch {
+          // 后端不可用时静默回退本地缓存
+        }
+
+        if (loaded.length === 0) {
+          // 2) 回退 localStorage
+          try {
+            const raw = localStorage.getItem('workbench_sessions');
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) loaded = parsed.filter(s => s && s.id);
+            }
+          } catch {}
+
+          // 3) 迁移旧版 workbench_messages（单会话历史）
+          if (loaded.length === 0) {
+            try {
+              const old = localStorage.getItem('workbench_messages');
+              if (old) {
+                const msgs = JSON.parse(old);
+                if (Array.isArray(msgs) && msgs.length > 0) {
+                  const now = Date.now();
+                  loaded = [{
+                    id: `s-${now}-migrated`,
+                    title: deriveSessionTitle(msgs),
+                    createdAt: now,
+                    updatedAt: now,
+                    messages: msgs,
+                  }];
+                }
+              }
+            } catch {}
+          }
+
+          // 4) 把本地历史一次性迁移到服务端数据库
+          if (loaded.length > 0) {
+            try { await dbApi.migrateLocalSessions(loaded); } catch {}
+          } else {
+            const fresh = createEmptySession();
+            loaded = [fresh];
+            try { await dbApi.apiCreateSession(fresh); } catch {}
+          }
+        }
+
+        // 清理重复空对话：保留一个无消息的会话，其余（历史遗留/并发创建）删除
+        const empties = loaded.filter(s => !s.messages || s.messages.length === 0);
+        if (empties.length > 1) {
+          const dupIds = empties.slice(1).map(s => s.id);
+          loaded = loaded.filter(s => !dupIds.includes(s.id));
+          for (const id of dupIds) { try { await dbApi.apiDeleteSession(id); } catch {} }
+        }
+
+        loaded.sort((a, b) => b.updatedAt - a.updatedAt);
+        if (loaded.length > 0) {
+          setSessions(loaded);
+          persistSessions(loaded);
+          setActiveSessionId(loaded[0].id);
+          setMessages(loaded[0].messages || []);
+        }
+
+        // 恢复 CSV 文件：服务端优先，本地回退并迁移
+        try {
+          let files: CSVFile[] = [];
+          const remoteFiles = await dbApi.fetchCSVFiles();
+          if (remoteFiles.length > 0) {
+            files = remoteFiles as CSVFile[];
+          } else {
+            const savedCSV = localStorage.getItem('workbench_csv_files');
+            if (savedCSV) {
+              const parsed = JSON.parse(savedCSV) as CSVFile[];
+              if (Array.isArray(parsed)) {
+                files = parsed;
+                for (const f of parsed) { try { await dbApi.apiSaveCSVFile(f); } catch {} }
+              }
+            }
+          }
+          if (files.length > 0) {
+            setCSVFiles(files);
+            setActiveCSVId(prev => prev || files[0].id);
           }
         } catch {}
 
-        // 3) 迁移旧版 workbench_messages（单会话历史）
-        if (loaded.length === 0) {
-          try {
-            const old = localStorage.getItem('workbench_messages');
-            if (old) {
-              const msgs = JSON.parse(old);
-              if (Array.isArray(msgs) && msgs.length > 0) {
-                const now = Date.now();
-                loaded = [{
-                  id: `s-${now}-migrated`,
-                  title: deriveSessionTitle(msgs),
-                  createdAt: now,
-                  updatedAt: now,
-                  messages: msgs,
-                }];
-              }
-            }
-          } catch {}
-        }
-
-        // 4) 把本地历史一次性迁移到服务端数据库
-        if (loaded.length > 0) {
-          try { await dbApi.migrateLocalSessions(loaded); } catch {}
-        } else {
-          const fresh = createEmptySession();
-          loaded = [fresh];
-          try { await dbApi.apiCreateSession(fresh); } catch {}
-        }
-      }
-      applyLoaded(loaded);
-
-      // 恢复 CSV 文件：服务端优先，本地回退并迁移
-      try {
-        let files: CSVFile[] = [];
-        const remoteFiles = await dbApi.fetchCSVFiles();
-        if (remoteFiles.length > 0) {
-          files = remoteFiles as CSVFile[];
-        } else {
-          const savedCSV = localStorage.getItem('workbench_csv_files');
-          if (savedCSV) {
-            const parsed = JSON.parse(savedCSV) as CSVFile[];
-            if (Array.isArray(parsed)) {
-              files = parsed;
-              for (const f of parsed) { try { await dbApi.apiSaveCSVFile(f); } catch {} }
-            }
+        // 恢复 AI 报告历史到 localStorage（DataPanel 读取）
+        try {
+          const reports = await dbApi.fetchReports();
+          for (const [fileId, content] of Object.entries(reports)) {
+            localStorage.setItem(`workbench_ai_report_${fileId}`, content);
           }
-        }
-        if (!cancelled && files.length > 0) {
-          setCSVFiles(files);
-          if (!activeCSVId) setActiveCSVId(files[0].id);
-        }
-      } catch {}
-
-      // 恢复 AI 报告历史到 localStorage（DataPanel 读取）
-      try {
-        const reports = await dbApi.fetchReports();
-        for (const [fileId, content] of Object.entries(reports)) {
-          localStorage.setItem(`workbench_ai_report_${fileId}`, content);
-        }
-      } catch {}
-    })();
-
+        } catch {}
+      })();
+    }
     loadKBs();
-    return () => { cancelled = true; };
   }, [loadKBs]);
 
   // ---- 持久化：当前会话消息写入会话列表 + 同步服务端数据库 ----
@@ -315,7 +341,15 @@ export default function WorkbenchPage() {
 
   // ---- 会话切换（保留滚动位置无需处理，直接换消息） ----
   const handleNewSession = () => {
-    // 当前会话为空时不重复新建
+    // 已有空对话（当前或列表中）时直接切过去，不重复新建
+    const existingEmpty = sessions.find(s => !s.messages || s.messages.length === 0);
+    if (existingEmpty) {
+      if (existingEmpty.id !== activeSessionId) {
+        setActiveSessionId(existingEmpty.id);
+        setMessages([]);
+      }
+      return;
+    }
     if (messages.length === 0) return;
     const s = createEmptySession();
     setSessions(prev => {
@@ -419,7 +453,7 @@ export default function WorkbenchPage() {
     try {
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({
           message: userText,
           kb_name: activeKB,
@@ -612,7 +646,7 @@ export default function WorkbenchPage() {
     });
 
     try {
-      const res = await fetch('/api/upload-doc', { method: 'POST', body: formData });
+      const res = await fetch('/api/upload-doc', { method: 'POST', headers: authHeaders(), body: formData });
       const data = await res.json();
       if (data.success) {
         updateMessage(statusId, {
@@ -642,7 +676,7 @@ export default function WorkbenchPage() {
     try {
       await fetch('/api/kb/create', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ name }),
       });
       await loadKBs();
@@ -655,7 +689,7 @@ export default function WorkbenchPage() {
 
   const handleDeleteKB = async (name: string) => {
     try {
-      const res = await fetch(`/api/kb/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const res = await fetch(`/api/kb/${encodeURIComponent(name)}`, { method: 'DELETE', headers: authHeaders() });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.detail) {
         alert(data.detail || `删除知识库「${name}」失败`);
@@ -693,7 +727,7 @@ export default function WorkbenchPage() {
   ) => {
     setDocPreviewLoading(true);
     try {
-      const res = await fetch(`/api/kb/${encodeURIComponent(kbName)}/doc-content?source=${encodeURIComponent(source)}`);
+      const res = await fetch(`/api/kb/${encodeURIComponent(kbName)}/doc-content?source=${encodeURIComponent(source)}`, { headers: authHeaders() });
       const data = await res.json();
       if (data.content !== undefined) {
         const items: DocChunk[] = Array.isArray(data.chunkList) ? data.chunkList : [];
@@ -796,6 +830,16 @@ export default function WorkbenchPage() {
                 🗑️ 清空对话
               </button>
             )}
+            <span className="text-xs text-slate-500 border-l border-slate-200 pl-3 ml-1">
+              👤 {currentUser?.username || '用户'}
+            </span>
+            <button
+              onClick={() => setShowLogoutConfirm(true)}
+              title="退出登录"
+              className="text-xs px-2 py-1 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded transition"
+            >
+              退出
+            </button>
           </div>
         </div>
 
@@ -919,6 +963,28 @@ export default function WorkbenchPage() {
         collapsed={dataPanelCollapsed}
         onToggle={() => setDataPanelCollapsed(!dataPanelCollapsed)}
       />
+
+      {/* 小屏幕浮层遮罩：点击空白处收起侧栏 / 数据面板 */}
+      {!sidebarCollapsed && (
+        <div className="wb-mobile-backdrop sidebar-backdrop" onClick={() => setSidebarCollapsed(true)} />
+      )}
+      {!dataPanelCollapsed && (
+        <div className="wb-mobile-backdrop panel-backdrop" onClick={() => setDataPanelCollapsed(true)} />
+      )}
+
+      {/* 退出登录确认弹窗 */}
+      {showLogoutConfirm && (
+        <div className="wb-modal-overlay" onClick={() => setShowLogoutConfirm(false)}>
+          <div className="wb-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="wb-modal-title">确认退出登录？</div>
+            <p className="wb-modal-desc">退出后需要重新输入用户名、手机号和密码才能进入工作台，本地临时缓存也会被清除。</p>
+            <div className="wb-modal-actions">
+              <button className="wb-modal-btn ghost" onClick={() => setShowLogoutConfirm(false)}>取消</button>
+              <button className="wb-modal-btn danger" onClick={handleLogout}>确认退出</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

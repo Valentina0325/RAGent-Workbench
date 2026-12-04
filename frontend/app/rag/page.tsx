@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { useLocalStorage } from '@/app/hooks/useLocalStorage';
+import { authHeaders } from '@/lib/auth-api';
 
 interface HistoryItem {
   question: string;
@@ -35,7 +36,7 @@ export default function RAGPage() {
     try {
       const res = await fetch('/api/rag', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ question }),
       });
 
@@ -85,7 +86,7 @@ export default function RAGPage() {
 
   return (
     <div className="dashboard-container">
-      <div className="max-w-7xl mx-auto">
+      <div className="max-w-7xl mx-auto px-4">
         <h1 className="title-gradient text-center mb-4">📚 知识库问答 (RAG)</h1>
         <p className="subtitle text-center mb-8">
           基于预置文档，智能回答你的问题，并显示引用来源

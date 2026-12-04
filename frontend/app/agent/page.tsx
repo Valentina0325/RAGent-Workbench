@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
+import { authHeaders, getCurrentUser } from '@/lib/auth-api';
 
 interface Step {
   tool: string;
@@ -29,12 +30,15 @@ export default function AgentPage() {
   const [error, setError] = useState('');
   const [mounted, setMounted] = useState(false);
 
-  // 从服务端数据库加载（失败回退 localStorage）
-  const SESSION_ID = '__agent_legacy__';
+  // 每个用户的 Agent 会话相互隔离
+  const [SESSION_ID] = useState(() => {
+    const u = getCurrentUser();
+    return u ? `__agent_${u.id}` : '__agent_legacy__';
+  });
   useEffect(() => {
     (async () => {
       try {
-        const res = await fetch('/api/db/sessions/' + SESSION_ID + '/messages');
+        const res = await fetch('/api/db/sessions/' + SESSION_ID + '/messages', { headers: authHeaders() });
         if (res.ok) {
           const { messages: remote } = await res.json();
           if (Array.isArray(remote) && remote.length > 0) {
@@ -55,13 +59,13 @@ export default function AgentPage() {
               setMessages(parsed);
               await fetch('/api/db/sessions', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...authHeaders() },
                 body: JSON.stringify({ id: SESSION_ID, title: 'Agent 助手' }),
               }).catch(() => {});
               await fetch('/api/db/sessions/' + SESSION_ID + '/messages', {
                 method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ messages: parsed }),
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ messages: parsed }),
               }).catch(() => {});
             }
           } catch (e) {}
@@ -77,12 +81,12 @@ export default function AgentPage() {
       localStorage.setItem('agent_messages', JSON.stringify(messages));
       fetch('/api/db/sessions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ id: SESSION_ID, title: 'Agent 助手' }),
       }).catch(() => {});
       fetch('/api/db/sessions/' + SESSION_ID + '/messages', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ messages }),
       }).catch(() => {});
     }
@@ -106,7 +110,7 @@ export default function AgentPage() {
     try {
       const res = await fetch('/api/plan', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ message: currentInput }),
       });
 
@@ -144,7 +148,7 @@ export default function AgentPage() {
 
   return (
     <div className="dashboard-container">
-      <div className="max-w-4xl mx-auto">
+      <div className="max-w-4xl mx-auto px-4">
         <div className="mb-6">
           <Link href="/" className="text-blue-600 hover:underline">
             ← 返回仪表盘
